@@ -12,6 +12,7 @@ tracing-subscriber = { version = "0.3.20", features = ["env-filter"] }
 tracing-appender = { version = "0.2" }
 once_cell = "1.21.1"
 tokio = { version = "1.44.1", features = ["full"] }
+tokio-socks = "=0.5.3"
 libc = "0.2.171"
 plist = "1.7.1"
 plist_ffi = { version = "0.1.6" }

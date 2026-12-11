@@ -17,6 +17,11 @@ windows-ci-check: build-ffi-native build-tools-native # build-cpp
 build-ffi-native:
   cargo build --release
 
+build-ffi-ios-device:
+  BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$(xcrun --sdk iphoneos --show-sdk-path)" \
+    IPHONEOS_DEPLOYMENT_TARGET=17.0 \
+    cargo build --release --target aarch64-apple-ios --features obfuscate
+
 [working-directory: 'tools']
 build-tools-native:
   cargo build --release
@@ -64,13 +69,18 @@ xcframework: apple-build
   zip -r swift/bundle.zip swift/IDevice.xcframework
   openssl dgst -sha256 swift/bundle.zip
 
-[working-directory: 'ffi']
-apple-build: # requires a Mac
-  # iOS device build
-  BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$(xcrun --sdk iphoneos --show-sdk-path)" \
-    IPHONEOS_DEPLOYMENT_TARGET=17.0 \
-    cargo build --release --target aarch64-apple-ios --features obfuscate
+ios-device-xcframework: build-ffi-ios-device package-ios-device-xcframework
 
+package-ios-device-xcframework:
+  rm -rf swift/IDevice.xcframework
+  rm -rf swift/libs
+  cp ffi/idevice.h swift/include/idevice.h
+  xcodebuild -create-xcframework \
+    -library target/aarch64-apple-ios/release/libidevice_ffi.a -headers swift/include \
+    -output swift/IDevice.xcframework
+
+[working-directory: 'ffi']
+apple-build: build-ffi-ios-device # requires a Mac
   # iOS Simulator (arm64)
   BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$(xcrun --sdk iphonesimulator --show-sdk-path)" \
     cargo build --release --target aarch64-apple-ios-sim

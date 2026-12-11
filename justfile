@@ -17,10 +17,11 @@ windows-ci-check: build-ffi-native build-tools-native # build-cpp
 build-ffi-native:
   cargo build --release
 
+[working-directory: 'ffi']
 build-ffi-ios-device:
   BINDGEN_EXTRA_CLANG_ARGS="--sysroot=$(xcrun --sdk iphoneos --show-sdk-path)" \
     IPHONEOS_DEPLOYMENT_TARGET=17.0 \
-    cargo build --release --target aarch64-apple-ios --features obfuscate
+    cargo build --package idevice-ffi --release --target aarch64-apple-ios --features obfuscate
 
 [working-directory: 'tools']
 build-tools-native:

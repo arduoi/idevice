@@ -10,9 +10,10 @@
 
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::null_mut;
+use std::time::Duration;
 
 use idevice::RemoteXpcClient;
-use idevice::remote_pairing::{RemotePairingClient, RpPairingSocket};
+use idevice::remote_pairing::{RemotePairingClient, RpPairingFile, RpPairingSocket};
 use idevice::{
     IdeviceError, IdeviceService, core_device_proxy::CoreDeviceProxy, provider::IdeviceProvider,
     rsd::RsdHandshake,
@@ -23,12 +24,16 @@ use crate::rp_pairing_file::{RpPairingFileHandle, RpPairingPeerDeviceC, peer_dev
 use crate::rsd::RsdHandshakeHandle;
 use crate::run_global_timeout;
 use crate::util::{SockAddr, idevice_sockaddr, idevice_socklen_t};
-use crate::{IdeviceFfiError, ffi_err, provider::IdeviceProviderHandle, run_sync_local};
+use crate::{
+    IdeviceFfiError, ffi_err, provider::IdeviceProviderHandle, run_sync_local, run_with_timeout,
+};
 use tokio_socks::tcp::Socks5Stream;
 
 struct PinCtx(*mut c_void);
 unsafe impl Send for PinCtx {}
 unsafe impl Sync for PinCtx {}
+
+const TUNNEL_SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Authenticated loopback SOCKS5 route supplied by the embedding application.
 /// The loopback restriction prevents credentials being sent to a network proxy.
@@ -103,7 +108,10 @@ async fn finish_tunnel(
     tunnel_addr.set_port(tunnel_port);
     let tunnel_stream = run_global_timeout(|| connect_tcp(tunnel_addr, proxy))
         .await
-        .map_err(|e| IdeviceError::InternalError(format!("TLS tunnel: {e}")))?;
+        .map_err(|error| match error {
+            IdeviceError::Timeout => IdeviceError::Timeout,
+            other => IdeviceError::InternalError(format!("TLS tunnel: {other}")),
+        })?;
     let tunnel = connect_tls_psk_tunnel_native(tunnel_stream, rpc.encryption_key()).await?;
 
     let client_ip: std::net::IpAddr = tunnel
@@ -122,15 +130,58 @@ async fn finish_tunnel(
     let raw = tunnel.into_inner();
     let mut adapter = idevice::tcp::adapter::Adapter::new(Box::new(raw), client_ip, server_ip);
     adapter.set_mss(mtu.saturating_sub(60));
-    let mut adapter = adapter.to_async_handle();
 
-    let rsd_stream = adapter
-        .connect(rsd_port)
+    // Keep the adapter local and unspawned until the initial RSD handshake
+    // finishes. AdapterHandle starts an independent task; if its connect path
+    // stalls, dropping only the FFI future cannot cancel that task.
+    let handshake = establish_initial_rsd_handshake(&mut adapter, rsd_port).await?;
+    Ok((adapter.to_async_handle(), handshake))
+}
+
+async fn establish_initial_rsd_handshake(
+    adapter: &mut idevice::tcp::adapter::Adapter,
+    rsd_port: u16,
+) -> Result<RsdHandshake, IdeviceError> {
+    let mut stream = idevice::tcp::stream::AdapterStream::connect(adapter, rsd_port)
         .await
-        .map_err(|e| IdeviceError::InternalError(format!("{e}")))?;
-    let handshake = RsdHandshake::new(rsd_stream).await?;
+        .map_err(|error| IdeviceError::InternalError(format!("RSD service connect: {error}")))?;
+    let handshake = RsdHandshake::new(&mut stream).await?;
+    stream
+        .close()
+        .await
+        .map_err(|error| IdeviceError::InternalError(format!("RSD service close: {error}")))?;
+    Ok(handshake)
+}
 
-    Ok((adapter, handshake))
+/// Runs the complete network tunnel setup under one deadline. Per-connect
+/// timeouts remain useful diagnostics, but this outer deadline also bounds
+/// Remote Pairing, TLS-PSK, CDTunnel setup, and the initial RSD handshake.
+async fn create_rppairing_tunnel_with_timeout(
+    socket_addr: std::net::SocketAddr,
+    hostname: &str,
+    pairing_file: &mut RpPairingFile,
+    pair_if_needed: bool,
+    proxy: Option<&Socks5Proxy>,
+    pin_callback: Option<extern "C" fn(context: *mut c_void) -> *const c_char>,
+    pin_context: &PinCtx,
+    timeout: Duration,
+) -> Result<(idevice::tcp::handle::AdapterHandle, RsdHandshake), IdeviceError> {
+    run_with_timeout(timeout, || async {
+        let stream = run_global_timeout(|| connect_tcp(socket_addr, proxy))
+            .await
+            .map_err(|error| match error {
+                IdeviceError::Timeout => IdeviceError::Timeout,
+                other => IdeviceError::InternalError(format!("Remote Pairing: {other}")),
+            })?;
+        let conn = RpPairingSocket::new(stream);
+        let mut rpc = RemotePairingClient::new(conn, hostname);
+        rpc.connect_with_options(pairing_file, pair_if_needed, async || {
+            get_pin(pin_callback, pin_context)
+        })
+        .await?;
+        finish_tunnel(&mut rpc, socket_addr, proxy).await
+    })
+    .await
 }
 
 fn write_result(
@@ -298,7 +349,7 @@ pub unsafe extern "C" fn tunnel_create_remotexpc(
     let rpf = unsafe { &mut (*pairing_file).0 };
     let ctx = PinCtx(pin_context);
 
-    let res = run_sync_local(async {
+    let res = run_sync_local(run_with_timeout(TUNNEL_SETUP_TIMEOUT, || async {
         // RSD handshake to discover tunnel service
         let rsd_stream = run_global_timeout(|| tokio::net::TcpStream::connect(socket_addr))
             .await
@@ -325,7 +376,7 @@ pub unsafe extern "C" fn tunnel_create_remotexpc(
             .await?;
 
         finish_tunnel(&mut rpc, socket_addr, None).await
-    });
+    }));
 
     match res {
         Ok((adapter, handshake)) => {
@@ -414,19 +465,16 @@ pub unsafe extern "C" fn tunnel_create_rppairing_with_options(
     let rpf = unsafe { &mut (*pairing_file).0 };
     let ctx = PinCtx(pin_context);
 
-    let res = run_sync_local(async {
-        // Connect directly and use raw RPPairing protocol
-        let stream = run_global_timeout(|| tokio::net::TcpStream::connect(socket_addr))
-            .await
-            .map_err(|e| IdeviceError::InternalError(format!("connect: {e}")))?;
-        let conn = RpPairingSocket::new(stream);
-
-        let mut rpc = RemotePairingClient::new(conn, &host);
-        rpc.connect_with_options(rpf, pair_if_needed, async || get_pin(pin_callback, &ctx))
-            .await?;
-
-        finish_tunnel(&mut rpc, socket_addr, None).await
-    });
+    let res = run_sync_local(create_rppairing_tunnel_with_timeout(
+        socket_addr,
+        &host,
+        rpf,
+        pair_if_needed,
+        None,
+        pin_callback,
+        &ctx,
+        TUNNEL_SETUP_TIMEOUT,
+    ));
 
     match res {
         Ok((adapter, handshake)) => {
@@ -511,16 +559,16 @@ pub unsafe extern "C" fn tunnel_create_rppairing_with_socks5_options(
     let rpf = unsafe { &mut (*pairing_file).0 };
     let ctx = PinCtx(pin_context);
 
-    let res = run_sync_local(async {
-        let stream = run_global_timeout(|| connect_tcp(socket_addr, Some(&proxy)))
-            .await
-            .map_err(|e| IdeviceError::InternalError(format!("Remote Pairing: {e}")))?;
-        let conn = RpPairingSocket::new(stream);
-        let mut rpc = RemotePairingClient::new(conn, &host);
-        rpc.connect_with_options(rpf, pair_if_needed, async || get_pin(pin_callback, &ctx))
-            .await?;
-        finish_tunnel(&mut rpc, socket_addr, Some(&proxy)).await
-    });
+    let res = run_sync_local(create_rppairing_tunnel_with_timeout(
+        socket_addr,
+        &host,
+        rpf,
+        pair_if_needed,
+        Some(&proxy),
+        pin_callback,
+        &ctx,
+        TUNNEL_SETUP_TIMEOUT,
+    ));
 
     match res {
         Ok((adapter, handshake)) => {
@@ -687,7 +735,53 @@ fn get_pin(cb: Option<extern "C" fn(*mut c_void) -> *const c_char>, ctx: &PinCtx
 #[cfg(test)]
 mod transport_tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use std::{
+        io,
+        pin::Pin,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        task::{Context, Poll},
+    };
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+
+    #[derive(Debug)]
+    struct PendingReadTransport(Arc<AtomicBool>);
+
+    impl Drop for PendingReadTransport {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl AsyncRead for PendingReadTransport {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for PendingReadTransport {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buffer: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buffer.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
 
     #[test]
     fn socks_proxy_rejects_non_loopback_and_empty_credentials() {
@@ -759,5 +853,182 @@ mod transport_tests {
         drop(stream);
         target_task.await.unwrap();
         proxy_task.await.unwrap();
+    }
+
+    #[test]
+    fn stalled_remote_pairing_returns_timeout_and_next_native_operation_runs() {
+        use std::{
+            io::{Read, Write},
+            net::{Shutdown, TcpListener, TcpStream},
+            sync::mpsc,
+            thread,
+            time::Duration,
+        };
+
+        let device_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let device_addr = device_listener.local_addr().unwrap();
+        let (request_seen_tx, request_seen_rx) = mpsc::channel();
+        let device_task = thread::spawn(move || {
+            let (mut device, _) = device_listener.accept().unwrap();
+            device
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut request = [0; 512];
+            let count = device.read(&mut request).unwrap();
+            assert!(count > 0, "expected the Remote Pairing request");
+            request_seen_tx.send(()).unwrap();
+
+            // The test peer deliberately never replies. The timeout must drop
+            // the client stream, which releases this blocking read.
+            let mut response = [0; 1];
+            match device.read(&mut response) {
+                Ok(0) | Err(_) => {}
+                Ok(_) => panic!("the stalled peer unexpectedly received a reply"),
+            }
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_task = thread::spawn(move || {
+            let (mut client, _) = proxy_listener.accept().unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut greeting = [0; 4];
+            client.read_exact(&mut greeting).unwrap();
+            assert_eq!(greeting, [5, 2, 0, 2]);
+            client.write_all(&[5, 2]).unwrap();
+
+            let mut auth_head = [0; 2];
+            client.read_exact(&mut auth_head).unwrap();
+            assert_eq!(auth_head[0], 1);
+            let mut username = vec![0; auth_head[1] as usize];
+            client.read_exact(&mut username).unwrap();
+            let mut password_len = [0; 1];
+            client.read_exact(&mut password_len).unwrap();
+            let mut password = vec![0; password_len[0] as usize];
+            client.read_exact(&mut password).unwrap();
+            assert_eq!(username, b"tsnet");
+            assert_eq!(password, b"test-secret");
+            client.write_all(&[1, 0]).unwrap();
+
+            let mut request = [0; 4];
+            client.read_exact(&mut request).unwrap();
+            assert_eq!(request, [5, 1, 0, 1]);
+            let mut ip = [0; 4];
+            client.read_exact(&mut ip).unwrap();
+            let mut port = [0; 2];
+            client.read_exact(&mut port).unwrap();
+            let target = std::net::SocketAddr::from((ip, u16::from_be_bytes(port)));
+            assert_eq!(target, device_addr);
+
+            let upstream = TcpStream::connect(target).unwrap();
+            client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+
+            let mut client_to_device = client.try_clone().unwrap();
+            let mut upstream_writer = upstream.try_clone().unwrap();
+            let upload = thread::spawn(move || {
+                let _ = std::io::copy(&mut client_to_device, &mut upstream_writer);
+                let _ = upstream_writer.shutdown(Shutdown::Write);
+            });
+            let mut upstream_reader = upstream;
+            let mut client_writer = client;
+            let _ = std::io::copy(&mut upstream_reader, &mut client_writer);
+            let _ = upload.join();
+        });
+
+        let proxy = Socks5Proxy::new(proxy_addr, "tsnet".into(), "test-secret".into()).unwrap();
+        let mut pairing_file = RpPairingFile::generate("stalled-peer-test");
+        let pin_context = PinCtx(null_mut());
+        let result = run_sync_local(create_rppairing_tunnel_with_timeout(
+            device_addr,
+            "sidestore-test",
+            &mut pairing_file,
+            false,
+            Some(&proxy),
+            None,
+            &pin_context,
+            Duration::from_secs(1),
+        ));
+
+        assert!(matches!(result, Err(IdeviceError::Timeout)));
+        request_seen_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the local device peer accepted the TCP connection and received RPPairing");
+
+        // The synchronous native operation returned; a subsequent operation on
+        // the same local FFI runtime is no longer stranded behind it.
+        let next_operation = run_sync_local(async { Ok::<(), IdeviceError>(()) });
+        assert!(next_operation.is_ok());
+
+        device_task.join().unwrap();
+        proxy_task.join().unwrap();
+    }
+
+    #[test]
+    fn stalled_tls_psk_returns_timeout_and_closes_the_socket() {
+        use std::{io::Read, net::TcpListener, sync::mpsc, thread, time::Duration};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (client_hello_seen_tx, client_hello_seen_rx) = mpsc::channel();
+        let peer_task = thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut header = [0; 5];
+            peer.read_exact(&mut header).unwrap();
+            assert_eq!(header[0], 0x16, "expected a TLS handshake record");
+            let payload_len = u16::from_be_bytes([header[3], header[4]]) as usize;
+            let mut payload = vec![0; payload_len];
+            peer.read_exact(&mut payload).unwrap();
+            client_hello_seen_tx.send(()).unwrap();
+
+            // No ServerHello: cancellation must close the owned TCP stream.
+            let mut trailing = [0; 1];
+            let _ = peer.read(&mut trailing);
+        });
+
+        let result = run_sync_local(run_with_timeout(Duration::from_secs(1), || async move {
+            let stream = tokio::net::TcpStream::connect(address)
+                .await
+                .map_err(|error| IdeviceError::InternalError(error.to_string()))?;
+            let _ =
+                idevice::remote_pairing::connect_tls_psk_tunnel_native(stream, &[0x5a; 32]).await?;
+            Ok::<(), IdeviceError>(())
+        }));
+
+        assert!(matches!(result, Err(IdeviceError::Timeout)));
+        client_hello_seen_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the local TLS peer received ClientHello before stalling");
+        peer_task.join().unwrap();
+    }
+
+    #[test]
+    fn stalled_initial_rsd_connect_drops_the_unspawned_adapter() {
+        use std::time::Duration;
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let observed_drop = Arc::clone(&dropped);
+        let host_ip = "10.0.0.1".parse().unwrap();
+        let peer_ip = "10.0.0.2".parse().unwrap();
+        let result = run_sync_local(run_with_timeout(
+            Duration::from_millis(100),
+            || async move {
+                let mut adapter = idevice::tcp::adapter::Adapter::new(
+                    Box::new(PendingReadTransport(observed_drop)),
+                    host_ip,
+                    peer_ip,
+                );
+                let _ = establish_initial_rsd_handshake(&mut adapter, 62000).await?;
+                Ok::<(), IdeviceError>(())
+            },
+        ));
+
+        assert!(matches!(result, Err(IdeviceError::Timeout)));
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "timeout must drop the adapter transport instead of leaving a background task"
+        );
     }
 }

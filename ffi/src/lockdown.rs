@@ -7,7 +7,7 @@ use plist_ffi::plist_t;
 
 use crate::{
     IdeviceFfiError, IdeviceHandle, IdevicePairingFile, ffi_err, provider::IdeviceProviderHandle,
-    run_sync_local,
+    run_global_timeout, run_sync_local,
 };
 #[cfg(all(feature = "core_device_proxy", feature = "rsd"))]
 use crate::{core_device_proxy::AdapterHandle, rsd::RsdHandshakeHandle};
@@ -80,11 +80,12 @@ pub unsafe extern "C" fn lockdownd_connect_rsd(
     if provider.is_null() || handshake.is_null() || client.is_null() {
         return ffi_err!(IdeviceError::FfiInvalidArg);
     }
-    let res: Result<LockdownClient, IdeviceError> = run_sync_local(async move {
-        let provider_ref = unsafe { &mut (*provider).0 };
-        let handshake_ref = unsafe { &mut (*handshake).0 };
-        LockdownClient::connect_rsd(provider_ref, handshake_ref).await
-    });
+    let res: Result<LockdownClient, IdeviceError> =
+        run_sync_local(run_global_timeout(|| async move {
+            let provider_ref = unsafe { &mut (*provider).0 };
+            let handshake_ref = unsafe { &mut (*handshake).0 };
+            LockdownClient::connect_rsd(provider_ref, handshake_ref).await
+        }));
 
     match res {
         Ok(r) => {
@@ -318,10 +319,11 @@ pub unsafe extern "C" fn lockdownd_get_value(
         })
     };
 
-    let res: Result<plist::Value, IdeviceError> = run_sync_local(async move {
-        let client_ref = unsafe { &mut (*client).0 };
-        client_ref.get_value(value, domain).await
-    });
+    let res: Result<plist::Value, IdeviceError> =
+        run_sync_local(run_global_timeout(|| async move {
+            let client_ref = unsafe { &mut (*client).0 };
+            client_ref.get_value(value, domain).await
+        }));
 
     match res {
         Ok(value) => {

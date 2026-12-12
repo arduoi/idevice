@@ -419,16 +419,27 @@ pub unsafe extern "C" fn idevice_set_global_timeout(secs: u64) {
     GLOBAL_TIMEOUT.store(secs, std::sync::atomic::Ordering::Relaxed);
 }
 
+pub(crate) async fn run_with_timeout<F, R, E>(
+    timeout: Duration,
+    operation: impl FnOnce() -> F,
+) -> Result<R, IdeviceError>
+where
+    F: Future<Output = Result<R, E>>,
+    E: Into<IdeviceError>,
+{
+    tokio::time::timeout(timeout, operation())
+        .await
+        .map_err(|_| IdeviceError::Timeout)?
+        .map_err(Into::into)
+}
+
 pub(crate) async fn run_global_timeout<F, R, E>(f: impl FnOnce() -> F) -> Result<R, IdeviceError>
 where
     F: Future<Output = Result<R, E>>,
     E: Into<IdeviceError>,
 {
-    let timeout = GLOBAL_TIMEOUT.load(Ordering::Relaxed);
-    tokio::time::timeout(Duration::from_secs(timeout), f())
-        .await
-        .map_err(|_| IdeviceError::Timeout)?
-        .map_err(Into::into)
+    let timeout = Duration::from_secs(GLOBAL_TIMEOUT.load(Ordering::Relaxed));
+    run_with_timeout(timeout, f).await
 }
 
 /// Frees an Idevice handle

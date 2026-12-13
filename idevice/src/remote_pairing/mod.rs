@@ -36,6 +36,7 @@ pub use lockdown::RemotePairingLockdownService;
 pub use peer_device::{PeerDevice, compute_auth_tag};
 pub use responder::{PAIRABLE_HOST_SERVICE_TYPE, PairableHost, PairableHostInfo};
 pub use rp_pairing_file::RpPairingFile;
+use rp_pairing_file::StagedPairingFile;
 pub use socket::{RpPairingSocket, RpPairingSocketProvider};
 #[cfg(feature = "openssl")]
 pub use tunnel::connect_tls_psk_tunnel;
@@ -102,6 +103,10 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
     /// Performs the RPPairing handshake, then pair-verify, falling back to a full
     /// pair-setup if verification fails.
     ///
+    /// Pairing-file changes are staged and committed only after the operation
+    /// succeeds. An error or timeout does not commit local changes, but the peer
+    /// may already have accepted a pair-setup request before the failure.
+    ///
     /// Both halves work against either of the services tvOS advertises. A
     /// successful return does not mean the connection can carry a tunnel, though:
     /// only `_remotepairing._tcp` serves [`Self::create_tcp_listener`], so on tvOS
@@ -118,7 +123,29 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
             .await
     }
 
+    /// Connects and optionally performs pair-setup when pair-verify fails.
+    ///
+    /// Pairing-file changes are staged and committed only after pair-verify or
+    /// pair-setup succeeds. The remote device may nevertheless have committed a
+    /// pair-setup before a later timeout or lost response; local staging does not
+    /// roll back changes made by the peer.
     pub async fn connect_with_options<Fut>(
+        &mut self,
+        pairing_file: &mut RpPairingFile,
+        pair_if_needed: bool,
+        pin_callback: impl Fn() -> Fut,
+    ) -> Result<(), IdeviceError>
+    where
+        Fut: std::future::Future<Output = String>,
+    {
+        let mut transaction = StagedPairingFile::new(pairing_file);
+        self.connect_with_options_in_place(transaction.staged_mut(), pair_if_needed, pin_callback)
+            .await?;
+        transaction.commit();
+        Ok(())
+    }
+
+    async fn connect_with_options_in_place<Fut>(
         &mut self,
         pairing_file: &mut RpPairingFile,
         pair_if_needed: bool,
@@ -141,7 +168,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
             return Err(RemotePairingError::PairVerifyFailed.into());
         }
 
-        self.pair(pairing_file, pin_callback).await
+        self.pair_in_place(pairing_file, pin_callback).await
     }
 
     /// Returns peer device info captured during this client's successful `pair()` flow.
@@ -383,7 +410,25 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
         }
     }
 
+    /// Performs pair-setup and commits pairing-file changes only on success.
+    /// A peer may have committed the pair record even if this method later
+    /// returns an error or the caller cancels it while waiting for the response.
     pub async fn pair<Fut>(
+        &mut self,
+        pairing_file: &mut RpPairingFile,
+        pin_callback: impl Fn() -> Fut,
+    ) -> Result<(), IdeviceError>
+    where
+        Fut: std::future::Future<Output = String>,
+    {
+        let mut transaction = StagedPairingFile::new(pairing_file);
+        self.pair_in_place(transaction.staged_mut(), pin_callback)
+            .await?;
+        transaction.commit();
+        Ok(())
+    }
+
+    async fn pair_in_place<Fut>(
         &mut self,
         pairing_file: &mut RpPairingFile,
         pin_callback: impl Fn() -> Fut,

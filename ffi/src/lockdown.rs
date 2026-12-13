@@ -14,7 +14,28 @@ use crate::{core_device_proxy::AdapterHandle, rsd::RsdHandshakeHandle};
 #[cfg(all(feature = "core_device_proxy", feature = "rsd"))]
 use idevice::RsdService as _;
 
-pub struct LockdowndClientHandle(pub LockdownClient);
+/// Caller-owned FFI allocation. A timed-out request drops the inner stream and
+/// leaves this allocation as an unusable tombstone until the caller frees it.
+pub struct LockdowndClientHandle(pub Option<LockdownClient>);
+
+unsafe fn lockdown_client_mut<'a>(
+    handle: *mut LockdowndClientHandle,
+) -> Result<&'a mut LockdownClient, IdeviceError> {
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        return Err(IdeviceError::FfiInvalidArg);
+    };
+    handle.0.as_mut().ok_or_else(|| {
+        IdeviceError::InternalError(
+            "Lockdown client was invalidated after a timeout; create a fresh client".into(),
+        )
+    })
+}
+
+fn invalidate_if_timeout<T, U>(client: &mut Option<T>, result: &Result<U, IdeviceError>) {
+    if matches!(result, Err(IdeviceError::Timeout)) {
+        client.take();
+    }
+}
 
 /// Connects to lockdownd service using provider
 ///
@@ -45,7 +66,7 @@ pub unsafe extern "C" fn lockdownd_connect(
 
     match res {
         Ok(r) => {
-            let boxed = Box::new(LockdowndClientHandle(r));
+            let boxed = Box::new(LockdowndClientHandle(Some(r)));
             unsafe { *client = Box::into_raw(boxed) };
             null_mut()
         }
@@ -89,7 +110,7 @@ pub unsafe extern "C" fn lockdownd_connect_rsd(
 
     match res {
         Ok(r) => {
-            let boxed = Box::new(LockdowndClientHandle(r));
+            let boxed = Box::new(LockdowndClientHandle(Some(r)));
             unsafe { *client = Box::into_raw(boxed) };
             null_mut()
         }
@@ -120,7 +141,7 @@ pub unsafe extern "C" fn lockdownd_new(
     }
     let socket = unsafe { Box::from_raw(socket) }.0;
     let r = LockdownClient::new(socket);
-    let boxed = Box::new(LockdowndClientHandle(r));
+    let boxed = Box::new(LockdowndClientHandle(Some(r)));
     unsafe { *client = Box::into_raw(boxed) };
     null_mut()
 }
@@ -143,7 +164,7 @@ pub unsafe extern "C" fn lockdownd_start_session(
     pairing_file: *mut IdevicePairingFile,
 ) -> *mut IdeviceFfiError {
     let res: Result<_, IdeviceError> = run_sync_local(async move {
-        let client_ref = unsafe { &mut (*client).0 };
+        let client_ref = unsafe { lockdown_client_mut(client) }?;
         let pairing_file_ref = unsafe { &(*pairing_file).0 };
 
         client_ref.start_session(pairing_file_ref).await
@@ -186,7 +207,7 @@ pub unsafe extern "C" fn lockdownd_start_service(
         .into_owned();
 
     let res: Result<(u16, bool), IdeviceError> = run_sync_local(async move {
-        let client_ref = unsafe { &mut (*client).0 };
+        let client_ref = unsafe { lockdown_client_mut(client) }?;
         client_ref.start_service(identifier).await
     });
 
@@ -256,7 +277,7 @@ pub unsafe extern "C" fn lockdownd_pair(
     };
 
     let res = run_sync_local(async move {
-        let client_ref = unsafe { &mut (*client).0 };
+        let client_ref = unsafe { lockdown_client_mut(client) }?;
 
         client_ref.pair(host_id, system_buid, host_name).await
     });
@@ -271,7 +292,9 @@ pub unsafe extern "C" fn lockdownd_pair(
     }
 }
 
-/// Gets a value from lockdownd
+/// Gets a value from lockdownd. If the request times out, this client handle is
+/// invalidated and must not be reused; the caller retains ownership and must free
+/// it normally before creating a fresh connection.
 ///
 /// # Arguments
 /// * `client` - A valid LockdowndClient handle
@@ -321,9 +344,13 @@ pub unsafe extern "C" fn lockdownd_get_value(
 
     let res: Result<plist::Value, IdeviceError> =
         run_sync_local(run_global_timeout(|| async move {
-            let client_ref = unsafe { &mut (*client).0 };
+            let client_ref = unsafe { lockdown_client_mut(client) }?;
             client_ref.get_value(value, domain).await
         }));
+
+    if let Some(handle) = unsafe { client.as_mut() } {
+        invalidate_if_timeout(&mut handle.0, &res);
+    }
 
     match res {
         Ok(value) => {
@@ -355,7 +382,7 @@ pub unsafe extern "C" fn lockdownd_enter_recovery(
     }
 
     let res: Result<(), IdeviceError> = run_sync_local(async move {
-        let client_ref = unsafe { &mut (*client).0 };
+        let client_ref = unsafe { lockdown_client_mut(client) }?;
         client_ref.enter_recovery().await
     });
 
@@ -409,7 +436,7 @@ pub unsafe extern "C" fn lockdownd_set_value(
     let value = unsafe { &mut *value }.borrow_self().clone();
 
     let res: Result<(), IdeviceError> = run_sync_local(async move {
-        let client_ref = unsafe { &mut (*client).0 };
+        let client_ref = unsafe { lockdown_client_mut(client) }?;
         client_ref.set_value(key, value, domain).await
     });
 
@@ -432,5 +459,58 @@ pub unsafe extern "C" fn lockdownd_client_free(handle: *mut LockdowndClientHandl
     if !handle.is_null() {
         tracing::debug!("Freeing lockdownd_client");
         let _ = unsafe { Box::from_raw(handle) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::Duration,
+    };
+
+    struct DropProbe(Arc<AtomicBool>);
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn timed_out_request_drops_inner_client_but_preserves_caller_owned_handle() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut inner = Some(DropProbe(dropped.clone()));
+        let timed_out = run_sync_local(crate::run_with_timeout(
+            Duration::from_millis(10),
+            || async {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                Ok::<(), IdeviceError>(())
+            },
+        ));
+        assert!(matches!(&timed_out, Err(IdeviceError::Timeout)));
+        invalidate_if_timeout(&mut inner, &timed_out);
+        assert!(inner.is_none());
+        assert!(dropped.load(Ordering::SeqCst));
+
+        let handle = Box::into_raw(Box::new(LockdowndClientHandle(None)));
+        assert!(matches!(
+            unsafe { lockdown_client_mut(handle) },
+            Err(IdeviceError::InternalError(_))
+        ));
+        // The FFI caller still owns the allocation and can free it normally.
+        unsafe { lockdownd_client_free(handle) };
+    }
+
+    #[test]
+    fn non_timeout_error_does_not_invalidate_client() {
+        let mut inner = Some(7_u8);
+        let failed: Result<(), IdeviceError> = Err(IdeviceError::FfiInvalidArg);
+        invalidate_if_timeout(&mut inner, &failed);
+        assert_eq!(inner, Some(7));
     }
 }

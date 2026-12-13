@@ -1,7 +1,9 @@
 [workspace]
-
 resolver = "2"
-members = ["ffi", "idevice", "tests", "tools"]
+members = ["ffi", "idevice", "tests", "tools", "vendor/jktcp"]
+
+[patch.crates-io]
+jktcp = { path = "vendor/jktcp" }
 
 [profile.release]
 opt-level = "z"

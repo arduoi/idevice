@@ -33,6 +33,7 @@ struct PinCtx(*mut c_void);
 unsafe impl Send for PinCtx {}
 unsafe impl Sync for PinCtx {}
 
+// Bounds async tunnel-setup work. It cannot interrupt synchronous C callbacks.
 const TUNNEL_SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Authenticated loopback SOCKS5 route supplied by the embedding application.
@@ -153,9 +154,9 @@ async fn establish_initial_rsd_handshake(
     Ok(handshake)
 }
 
-/// Runs the complete network tunnel setup under one deadline. Per-connect
-/// timeouts remain useful diagnostics, but this outer deadline also bounds
-/// Remote Pairing, TLS-PSK, CDTunnel setup, and the initial RSD handshake.
+/// Bounds asynchronous transport and tunnel setup. A synchronous C PIN callback
+/// (when supplied) runs inline and cannot be interrupted by this deadline, so
+/// wall-clock duration may exceed `timeout` by the callback's duration.
 async fn create_rppairing_tunnel_with_timeout(
     socket_addr: std::net::SocketAddr,
     hostname: &str,
@@ -240,6 +241,10 @@ pub unsafe extern "C" fn tunnel_create_usb(
 ///
 /// For iOS, `pin_callback` can be NULL (defaults to "000000").
 /// For Apple TV / Vision Pro, provide a callback returning the on-screen PIN.
+/// The callback is synchronous and cannot be interrupted by a Tokio timeout;
+/// this USB pairing operation has no end-to-end setup deadline. A failed call
+/// may still have paired the device if it committed before a later error or lost
+/// response; no new pairing-file handle is then written to `out_pairing_file`.
 ///
 /// # Safety
 /// All pointer arguments must be valid and non-null (except `pin_callback`/`pin_context`).
@@ -314,6 +319,13 @@ pub unsafe extern "C" fn tunnel_pair_usb(
 ///
 /// Use this when connecting to a device discovered via `_remoted._tcp` (RSD port).
 /// The connection goes: RSD → find tunnel service → RemoteXPC → RPPairing → tunnel.
+/// A 30-second Tokio deadline bounds asynchronous setup steps. The optional PIN
+/// callback runs synchronously and cannot be interrupted, so total wall time may
+/// exceed that deadline by the callback's duration.
+///
+/// Pairing-file changes are committed only after pair-verify or pair-setup
+/// succeeds. If the device commits a new record before a timeout or lost response,
+/// the original local file remains unchanged, but the peer may already have changed.
 ///
 /// # Safety
 /// All pointer arguments must be valid and non-null (except `pin_callback`/`pin_context`).
@@ -391,13 +403,14 @@ pub unsafe extern "C" fn tunnel_create_remotexpc(
 ///
 /// Use this when connecting to a device discovered via `_remotepairing._tcp`.
 /// The connection goes: direct TCP → RPPairing (JSON) → tunnel.
+/// A 30-second Tokio deadline bounds asynchronous setup steps. The optional PIN
+/// callback runs synchronously and cannot be interrupted, so total wall time may
+/// exceed that deadline by the callback's duration.
 ///
-/// `pairing_file` is used for pair-verify. If verification fails (typically
-/// because the device has never been paired with this host) a full pair-setup
-/// runs on the same connection and `pairing_file` is updated in place, so the
-/// caller should persist it afterwards regardless of whether it was freshly
-/// generated.
-///
+/// The pairing file is updated only after pair-verify or pair-setup succeeds.
+/// The device may already have committed pair-setup when a timeout or lost
+/// response occurs; in that case the local record remains unchanged, but the
+/// peer may have changed.
 ///
 /// # Safety
 /// All pointer arguments must be valid and non-null (except `pin_callback`/`pin_context`).
@@ -429,6 +442,14 @@ pub unsafe extern "C" fn tunnel_create_rppairing(
 }
 
 /// Creates a tunnel over the network via raw RPPairing protocol, with optional pairing fallback.
+///
+/// A 30-second Tokio deadline bounds asynchronous setup steps. The optional PIN
+/// callback runs synchronously and cannot be interrupted, so total wall time may
+/// exceed that deadline by the callback's duration.
+///
+/// Pairing-file changes are committed only after pair-verify or pair-setup
+/// succeeds. A timeout or lost response may follow a pair-setup committed by the
+/// device; the original local record is preserved, but the peer may have changed.
 ///
 /// # Safety
 /// All pointer arguments must be valid and non-null (except `pin_callback`/`pin_context`).
@@ -488,6 +509,10 @@ pub unsafe extern "C" fn tunnel_create_rppairing_with_options(
 /// RPPairing variant that injects an authenticated, loopback-only SOCKS5
 /// transport. The same proxy is used for the dynamically negotiated TLS-PSK
 /// socket in `finish_tunnel`, not only for the initial port.
+///
+/// Uses the same 30-second asynchronous setup deadline and pairing-file commit
+/// rules as `tunnel_create_rppairing_with_options`. A synchronous PIN callback
+/// cannot be interrupted and may extend wall time beyond that deadline.
 ///
 /// # Safety
 /// Pointer requirements match `tunnel_create_rppairing_with_options`; the SOCKS
@@ -653,10 +678,14 @@ pub unsafe extern "C" fn idevice_tcp_probe_via_socks5(
 /// # Arguments
 /// * `addr` / `addr_len` - address of the pairing service to connect to.
 /// * `hostname` - name this host presents to the device.
-/// * `pairing_file` - borrowed, not consumed. Updated in place on success. Pass a
-///   freshly generated file (`rp_pairing_file_generate`) for a first-time pairing.
-/// * `pin_callback` / `pin_context` - invoked to obtain the PIN shown on the
-///   device. May be `NULL`.
+/// * `pairing_file` - borrowed, not consumed. Updated in place only after a
+///   successful pair-verify/pair-setup. Pass a freshly generated file
+///   (`rp_pairing_file_generate`) for a first-time pairing.
+/// * `pin_callback` / `pin_context` - invoked synchronously to obtain the PIN
+///   shown on the device. It cannot be interrupted. This function has no
+///   end-to-end setup deadline; only the initial TCP connect is bounded.
+///   If a later protocol error or connection failure follows a remote pair-setup
+///   commit, the unchanged local file is preserved while the device may have changed.
 /// * `out_peer_device` - optional. If non-NULL, receives the paired device's
 ///   identity, which the caller must free with `rppairing_peer_device_free`. Only
 ///   written when a pair-setup actually ran; a successful pair-verify leaves it
@@ -720,6 +749,8 @@ pub unsafe extern "C" fn rppairing_pair_network(
     }
 }
 
+// This C callback is synchronous and runs inline on the executor thread. Tokio
+// timeouts cannot pre-empt it; callers that block must account for the extra time.
 fn get_pin(cb: Option<extern "C" fn(*mut c_void) -> *const c_char>, ctx: &PinCtx) -> String {
     if let Some(cb) = cb {
         let ptr = cb(ctx.0);

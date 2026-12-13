@@ -173,9 +173,10 @@ pub unsafe extern "C" fn remote_pairing_lockdown_validate_pairing(
 ///
 /// # Arguments
 /// * [`handle`] - The client handle
-/// * [`pairing_file`] - The RPPairing file to pair with, e.g. a fresh one from
-///   `rp_pairing_file_generate`. Updated in place on success, so write it out
-///   afterwards to keep the pairing.
+/// * [`pairing_file`] - The RPPairing file to pair with. Updated in place only
+///   when pair-setup succeeds, so write it out afterwards to keep the pairing.
+///   The device may commit the record before an error or lost response; in that
+///   case the original local file remains unchanged, but the peer may have changed.
 /// * [`pin`] - The PIN to answer a Trust prompt with, or NULL for `000000`.
 ///   Pairing over USB is promptless, so the device should never ask.
 ///
@@ -218,7 +219,9 @@ pub unsafe extern "C" fn remote_pairing_lockdown_pair(
 /// # Arguments
 /// * [`handle`] - The client handle
 /// * [`pairing_file`] - The RPPairing file to validate or pair with. Updated in
-///   place when pairing happens, so write it out afterwards.
+///   place only if the connect/pair operation succeeds; write it out afterwards.
+///   The device may commit a new record before an error or lost response, while
+///   the original local file remains unchanged.
 /// * [`pin`] - The PIN to answer a Trust prompt with, or NULL for `000000`
 ///
 /// # Returns

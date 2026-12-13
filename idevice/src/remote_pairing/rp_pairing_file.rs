@@ -170,6 +170,30 @@ impl RpPairingFile {
     }
 }
 
+/// A copy-on-write transaction for a pairing file. Changes remain private until
+/// `commit` is called; dropping the transaction leaves the original untouched.
+pub(crate) struct StagedPairingFile<'a> {
+    original: &'a mut RpPairingFile,
+    staged: RpPairingFile,
+}
+
+impl<'a> StagedPairingFile<'a> {
+    pub(crate) fn new(original: &'a mut RpPairingFile) -> Self {
+        Self {
+            staged: original.clone(),
+            original,
+        }
+    }
+
+    pub(crate) fn staged_mut(&mut self) -> &mut RpPairingFile {
+        &mut self.staged
+    }
+
+    pub(crate) fn commit(self) {
+        *self.original = self.staged;
+    }
+}
+
 impl std::fmt::Debug for RpPairingFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RpPairingFile")
@@ -177,5 +201,47 @@ impl std::fmt::Debug for RpPairingFile {
             .field("identifier", &self.identifier)
             .field("alt_irk", &self.alt_irk)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn timeout_drops_staged_pairing_changes_and_preserves_original_record() {
+        let mut original = RpPairingFile::generate("pairing-transaction-test");
+        original.alt_irk = Some(vec![0x42; 16]);
+        original.generated_by = None;
+        let original_bytes = original.to_bytes();
+        assert!(original.is_paired());
+
+        let result = tokio::time::timeout(Duration::from_millis(10), async {
+            let mut transaction = StagedPairingFile::new(&mut original);
+            transaction.staged_mut().recreate_signing_keys();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            transaction.commit();
+        })
+        .await;
+
+        assert!(result.is_err(), "the staged operation must time out");
+        assert!(original.is_paired(), "the original pairing remains usable");
+        assert_eq!(original.to_bytes(), original_bytes);
+    }
+
+    #[test]
+    fn successful_pairing_transaction_publishes_staged_file() {
+        let mut original = RpPairingFile::generate("pairing-transaction-success");
+        original.alt_irk = Some(vec![0x24; 16]);
+        original.generated_by = None;
+        let original_bytes = original.to_bytes();
+
+        let mut transaction = StagedPairingFile::new(&mut original);
+        transaction.staged_mut().recreate_signing_keys();
+        transaction.commit();
+
+        assert_ne!(original.to_bytes(), original_bytes);
+        assert!(!original.is_paired());
     }
 }

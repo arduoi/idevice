@@ -1,13 +1,14 @@
 // Jackson Coxson
 
 use std::ptr::null_mut;
+use std::time::Duration;
 
 use idevice::{IdeviceError, IdeviceService, lockdown::LockdownClient, provider::IdeviceProvider};
 use plist_ffi::plist_t;
 
 use crate::{
     IdeviceFfiError, IdeviceHandle, IdevicePairingFile, ffi_err, provider::IdeviceProviderHandle,
-    run_global_timeout, run_sync_local,
+    run_global_timeout, run_sync_local, run_with_timeout,
 };
 #[cfg(all(feature = "core_device_proxy", feature = "rsd"))]
 use crate::{core_device_proxy::AdapterHandle, rsd::RsdHandshakeHandle};
@@ -115,6 +116,106 @@ pub unsafe extern "C" fn lockdownd_connect_rsd(
             null_mut()
         }
         Err(e) => ffi_err!(e),
+    }
+}
+
+/// Stable result codes for `lockdownd_probe_retained_rsd`.
+#[cfg(all(feature = "core_device_proxy", feature = "rsd"))]
+pub const IDEVICE_RETAINED_RSD_PROBE_ALIVE: i32 = 0;
+#[cfg(all(feature = "core_device_proxy", feature = "rsd"))]
+pub const IDEVICE_RETAINED_RSD_PROBE_CLOSED: i32 = 1;
+#[cfg(all(feature = "core_device_proxy", feature = "rsd"))]
+pub const IDEVICE_RETAINED_RSD_PROBE_TRANSIENT: i32 = 2;
+#[cfg(all(feature = "core_device_proxy", feature = "rsd"))]
+pub const IDEVICE_RETAINED_RSD_PROBE_INVALID_RESPONSE: i32 = 3;
+#[cfg(all(feature = "core_device_proxy", feature = "rsd"))]
+pub const IDEVICE_RETAINED_RSD_PROBE_INVALID_ARGUMENT: i32 = 4;
+
+#[cfg(all(feature = "core_device_proxy", feature = "rsd"))]
+fn classify_retained_probe_error(error: &IdeviceError) -> i32 {
+    match error {
+        IdeviceError::NoEstablishedConnection => IDEVICE_RETAINED_RSD_PROBE_CLOSED,
+        IdeviceError::Socket(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+            IDEVICE_RETAINED_RSD_PROBE_CLOSED
+        }
+        IdeviceError::Socket(_) | IdeviceError::Timeout => IDEVICE_RETAINED_RSD_PROBE_TRANSIENT,
+        _ => IDEVICE_RETAINED_RSD_PROBE_INVALID_RESPONSE,
+    }
+}
+
+/// Performs one bounded GetValue request over an existing RSD adapter.
+///
+/// This does not reconnect or mutate the adapter. A timeout or ordinary socket
+/// error is reported as transient so callers can retain the session and retry
+/// on the next real network-path change. A closed adapter is a separate result.
+///
+/// # Safety
+/// `provider` and `handshake` must be valid handles created by this library.
+/// `timeout_ms` must be greater than zero.
+#[cfg(all(feature = "core_device_proxy", feature = "rsd"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lockdownd_probe_retained_rsd(
+    provider: *mut AdapterHandle,
+    handshake: *mut RsdHandshakeHandle,
+    timeout_ms: u32,
+) -> i32 {
+    if provider.is_null() || handshake.is_null() || timeout_ms == 0 {
+        return IDEVICE_RETAINED_RSD_PROBE_INVALID_ARGUMENT;
+    }
+
+    let result: Result<(), IdeviceError> = run_sync_local(run_with_timeout(
+        Duration::from_millis(u64::from(timeout_ms)),
+        || async move {
+            let provider_ref = unsafe { &mut (*provider).0 };
+            let handshake_ref = unsafe { &mut (*handshake).0 };
+            let mut client = LockdownClient::connect_rsd(provider_ref, handshake_ref).await?;
+            let value = client
+                .get_value(Some("UniqueDeviceID"), None)
+                .await?;
+            if value.as_string().is_some_and(|identifier| !identifier.is_empty()) {
+                Ok(())
+            } else {
+                Err(IdeviceError::UnexpectedResponse(
+                    "Cached RSD returned an invalid device identity".into(),
+                ))
+            }
+        },
+    ));
+
+    match result {
+        Ok(()) => IDEVICE_RETAINED_RSD_PROBE_ALIVE,
+        Err(error) => classify_retained_probe_error(&error),
+    }
+}
+
+#[cfg(all(test, feature = "core_device_proxy", feature = "rsd"))]
+mod retained_probe_tests {
+    use super::*;
+
+    #[test]
+    fn retained_probe_classifies_closed_and_transient_errors_by_type() {
+        assert_eq!(
+            classify_retained_probe_error(&IdeviceError::NoEstablishedConnection),
+            IDEVICE_RETAINED_RSD_PROBE_CLOSED
+        );
+        assert_eq!(
+            classify_retained_probe_error(&IdeviceError::Socket(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "adapter closed",
+            ))),
+            IDEVICE_RETAINED_RSD_PROBE_CLOSED
+        );
+        assert_eq!(
+            classify_retained_probe_error(&IdeviceError::Timeout),
+            IDEVICE_RETAINED_RSD_PROBE_TRANSIENT
+        );
+        assert_eq!(
+            classify_retained_probe_error(&IdeviceError::Socket(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "path transition",
+            ))),
+            IDEVICE_RETAINED_RSD_PROBE_TRANSIENT
+        );
     }
 }
 

@@ -123,12 +123,9 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
             .await
     }
 
-    /// Connects and optionally performs pair-setup when pair-verify fails.
-    ///
-    /// Pairing-file changes are staged and committed only after pair-verify or
-    /// pair-setup succeeds. The remote device may nevertheless have committed a
-    /// pair-setup before a later timeout or lost response; local staging does not
-    /// roll back changes made by the peer.
+    /// Connects using a string-returning callback. A null callback still uses
+    /// the documented default PIN; use `connect_with_options_fallible` when the
+    /// caller needs to propagate cancellation or another callback error.
     pub async fn connect_with_options<Fut>(
         &mut self,
         pairing_file: &mut RpPairingFile,
@@ -138,21 +135,43 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
     where
         Fut: std::future::Future<Output = String>,
     {
-        let mut transaction = StagedPairingFile::new(pairing_file);
-        self.connect_with_options_in_place(transaction.staged_mut(), pair_if_needed, pin_callback)
-            .await?;
-        transaction.commit();
-        Ok(())
+        self.connect_with_options_fallible(pairing_file, pair_if_needed, move || {
+            let pin_future = pin_callback();
+            async move { Ok(pin_future.await) }
+        })
+        .await
     }
 
-    async fn connect_with_options_in_place<Fut>(
+    /// Connects with a fallible PIN callback. Returning an error aborts pairing
+    /// without silently substituting the default PIN.
+    pub async fn connect_with_options_fallible<Fut>(
         &mut self,
         pairing_file: &mut RpPairingFile,
         pair_if_needed: bool,
         pin_callback: impl Fn() -> Fut,
     ) -> Result<(), IdeviceError>
     where
-        Fut: std::future::Future<Output = String>,
+        Fut: std::future::Future<Output = Result<String, IdeviceError>>,
+    {
+        let mut transaction = StagedPairingFile::new(pairing_file);
+        self.connect_with_options_in_place_fallible(
+            transaction.staged_mut(),
+            pair_if_needed,
+            pin_callback,
+        )
+        .await?;
+        transaction.commit();
+        Ok(())
+    }
+
+    async fn connect_with_options_in_place_fallible<Fut>(
+        &mut self,
+        pairing_file: &mut RpPairingFile,
+        pair_if_needed: bool,
+        pin_callback: impl Fn() -> Fut,
+    ) -> Result<(), IdeviceError>
+    where
+        Fut: std::future::Future<Output = Result<String, IdeviceError>>,
     {
         self.attempt_pair_verify().await?;
 
@@ -168,7 +187,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
             return Err(RemotePairingError::PairVerifyFailed.into());
         }
 
-        self.pair_in_place(pairing_file, pin_callback).await
+        self.pair_in_place_fallible(pairing_file, pin_callback).await
     }
 
     /// Returns peer device info captured during this client's successful `pair()` flow.
@@ -410,9 +429,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
         }
     }
 
-    /// Performs pair-setup and commits pairing-file changes only on success.
-    /// A peer may have committed the pair record even if this method later
-    /// returns an error or the caller cancels it while waiting for the response.
+    /// Performs pair-setup using a string-returning callback.
     pub async fn pair<Fut>(
         &mut self,
         pairing_file: &mut RpPairingFile,
@@ -421,20 +438,38 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
     where
         Fut: std::future::Future<Output = String>,
     {
-        let mut transaction = StagedPairingFile::new(pairing_file);
-        self.pair_in_place(transaction.staged_mut(), pin_callback)
-            .await?;
-        transaction.commit();
-        Ok(())
+        self.pair_fallible(pairing_file, move || {
+            let pin_future = pin_callback();
+            async move { Ok(pin_future.await) }
+        })
+        .await
     }
 
-    async fn pair_in_place<Fut>(
+    /// Performs pair-setup with a fallible PIN callback. Pairing-file changes
+    /// are staged and committed only on success; callback cancellation is
+    /// propagated without substituting a default PIN.
+    pub async fn pair_fallible<Fut>(
         &mut self,
         pairing_file: &mut RpPairingFile,
         pin_callback: impl Fn() -> Fut,
     ) -> Result<(), IdeviceError>
     where
-        Fut: std::future::Future<Output = String>,
+        Fut: std::future::Future<Output = Result<String, IdeviceError>>,
+    {
+        let mut transaction = StagedPairingFile::new(pairing_file);
+        self.pair_in_place_fallible(transaction.staged_mut(), pin_callback)
+            .await?;
+        transaction.commit();
+        Ok(())
+    }
+
+    async fn pair_in_place_fallible<Fut>(
+        &mut self,
+        pairing_file: &mut RpPairingFile,
+        pin_callback: impl Fn() -> Fut,
+    ) -> Result<(), IdeviceError>
+    where
+        Fut: std::future::Future<Output = Result<String, IdeviceError>>,
     {
         let (salt, public_key, pin) = self.request_pair_consent(pin_callback).await?;
         let key = self.init_srp_context(&salt, &public_key, &pin).await?;
@@ -454,7 +489,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
         pin_callback: impl Fn() -> Fut,
     ) -> Result<(Vec<u8>, Vec<u8>, String), IdeviceError>
     where
-        Fut: std::future::Future<Output = String>,
+        Fut: std::future::Future<Output = Result<String, IdeviceError>>,
     {
         let tlv = tlv::serialize_tlv8(&[
             tlv::TLV8Entry {
@@ -555,7 +590,7 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
 
         let pin = match pin {
             Some(p) => p,
-            None => pin_callback().await,
+            None => pin_callback().await?,
         };
 
         if salt.is_empty() || public_key.is_empty() {

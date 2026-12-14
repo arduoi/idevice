@@ -27,7 +27,7 @@ use crate::util::{SockAddr, idevice_sockaddr, idevice_socklen_t};
 use crate::{
     IdeviceFfiError, ffi_err, provider::IdeviceProviderHandle, run_sync_local, run_with_timeout,
 };
-use tokio_socks::tcp::Socks5Stream;
+use tokio_socks::{Error as Socks5Error, tcp::Socks5Stream};
 
 struct PinCtx(*mut c_void);
 unsafe impl Send for PinCtx {}
@@ -176,7 +176,7 @@ async fn create_rppairing_tunnel_with_timeout(
             })?;
         let conn = RpPairingSocket::new(stream);
         let mut rpc = RemotePairingClient::new(conn, hostname);
-        rpc.connect_with_options(pairing_file, pair_if_needed, async || {
+        rpc.connect_with_options_fallible(pairing_file, pair_if_needed, async || {
             get_pin(pin_callback, pin_context)
         })
         .await?;
@@ -300,7 +300,7 @@ pub unsafe extern "C" fn tunnel_pair_usb(
 
         let mut rpf = RpPairingFile::generate(&host);
         let mut rpc = RemotePairingClient::new(conn, &host);
-        rpc.connect(&mut rpf, async || get_pin(pin_callback, &ctx))
+        rpc.connect_with_options_fallible(&mut rpf, true, async || get_pin(pin_callback, &ctx))
             .await?;
 
         Ok::<_, IdeviceError>(rpf)
@@ -384,7 +384,7 @@ pub unsafe extern "C" fn tunnel_create_remotexpc(
 
         // RPPairing over RemoteXPC
         let mut rpc = RemotePairingClient::new(conn, &host);
-        rpc.connect(rpf, async || get_pin(pin_callback, &ctx))
+        rpc.connect_with_options_fallible(rpf, true, async || get_pin(pin_callback, &ctx))
             .await?;
 
         finish_tunnel(&mut rpc, socket_addr, None).await
@@ -668,6 +668,132 @@ pub unsafe extern "C" fn idevice_tcp_probe_via_socks5(
     }
 }
 
+/// Stable result codes for `idevice_tcp_probe_via_socks5_with_timeout`.
+pub const IDEVICE_SOCKS5_PROBE_REACHABLE: i32 = 0;
+pub const IDEVICE_SOCKS5_PROBE_ENDPOINT_UNREACHABLE: i32 = 1;
+pub const IDEVICE_SOCKS5_PROBE_PROXY_UNAVAILABLE: i32 = 2;
+pub const IDEVICE_SOCKS5_PROBE_PROXY_AUTH_FAILED: i32 = 3;
+pub const IDEVICE_SOCKS5_PROBE_TIMED_OUT: i32 = 4;
+pub const IDEVICE_SOCKS5_PROBE_TRANSPORT_FAILURE: i32 = 5;
+pub const IDEVICE_SOCKS5_PROBE_INVALID_ARGUMENT: i32 = 6;
+
+fn classify_socks5_probe_error(error: Socks5Error) -> i32 {
+    match error {
+        Socks5Error::ProxyServerUnreachable => IDEVICE_SOCKS5_PROBE_PROXY_UNAVAILABLE,
+        Socks5Error::NoAcceptableAuthMethods
+        | Socks5Error::UnknownAuthMethod
+        | Socks5Error::InvalidAuthValues(_)
+        | Socks5Error::PasswordAuthFailure(_)
+        | Socks5Error::AuthorizationRequired
+        | Socks5Error::IdentdAuthFailure
+        | Socks5Error::InvalidUserIdAuthFailure => IDEVICE_SOCKS5_PROBE_PROXY_AUTH_FAILED,
+        Socks5Error::GeneralSocksServerFailure
+        | Socks5Error::ConnectionNotAllowedByRuleset
+        | Socks5Error::NetworkUnreachable
+        | Socks5Error::HostUnreachable
+        | Socks5Error::ConnectionRefused
+        | Socks5Error::TtlExpired
+        | Socks5Error::UnknownError => IDEVICE_SOCKS5_PROBE_ENDPOINT_UNREACHABLE,
+        Socks5Error::CommandNotSupported
+        | Socks5Error::AddressTypeNotSupported
+        | Socks5Error::InvalidResponseVersion
+        | Socks5Error::InvalidReservedByte
+        | Socks5Error::UnknownAddressType => IDEVICE_SOCKS5_PROBE_PROXY_UNAVAILABLE,
+        Socks5Error::InvalidTargetAddress(_) | Socks5Error::ParseError(_) => {
+            IDEVICE_SOCKS5_PROBE_INVALID_ARGUMENT
+        }
+        Socks5Error::Io(_) => IDEVICE_SOCKS5_PROBE_TRANSPORT_FAILURE,
+    }
+}
+
+async fn probe_socks5_target(
+    proxy: &Socks5Proxy,
+    target: std::net::SocketAddr,
+    timeout: Duration,
+) -> i32 {
+    match tokio::time::timeout(
+        timeout,
+        Socks5Stream::connect_with_password(
+            proxy.endpoint,
+            target,
+            proxy.username.as_str(),
+            proxy.password.as_str(),
+        ),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => {
+            drop(stream);
+            IDEVICE_SOCKS5_PROBE_REACHABLE
+        }
+        Ok(Err(error)) => classify_socks5_probe_error(error),
+        Err(_) => IDEVICE_SOCKS5_PROBE_TIMED_OUT,
+    }
+}
+
+/// Probes a target through loopback SOCKS5 with a per-call deadline.
+///
+/// The result distinguishes a refused/unreachable target from an unavailable
+/// local proxy and a transient I/O failure. `timeout_ms` bounds the complete
+/// SOCKS5 connection and authentication exchange.
+///
+/// # Safety
+/// All pointer arguments must be valid; `addr` must point to a valid socket
+/// address of `addr_len` bytes. `timeout_ms` must be greater than zero.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn idevice_tcp_probe_via_socks5_with_timeout(
+    addr: *const idevice_sockaddr,
+    addr_len: idevice_socklen_t,
+    proxy_addr: *const c_char,
+    proxy_port: u16,
+    proxy_username: *const c_char,
+    proxy_password: *const c_char,
+    timeout_ms: u32,
+) -> i32 {
+    if addr.is_null()
+        || proxy_addr.is_null()
+        || proxy_username.is_null()
+        || proxy_password.is_null()
+        || timeout_ms == 0
+    {
+        return IDEVICE_SOCKS5_PROBE_INVALID_ARGUMENT;
+    }
+    let target = match crate::util::c_socket_to_rust(addr as *const SockAddr, addr_len) {
+        Ok(address) => address,
+        Err(_) => return IDEVICE_SOCKS5_PROBE_INVALID_ARGUMENT,
+    };
+    let proxy_host = match unsafe { CStr::from_ptr(proxy_addr) }.to_str() {
+        Ok(host) => host,
+        Err(_) => return IDEVICE_SOCKS5_PROBE_INVALID_ARGUMENT,
+    };
+    let proxy_ip = match proxy_host.parse::<std::net::IpAddr>() {
+        Ok(ip) if ip.is_loopback() => ip,
+        _ => return IDEVICE_SOCKS5_PROBE_INVALID_ARGUMENT,
+    };
+    let username = match unsafe { CStr::from_ptr(proxy_username) }.to_str() {
+        Ok(value) => value.to_owned(),
+        Err(_) => return IDEVICE_SOCKS5_PROBE_INVALID_ARGUMENT,
+    };
+    let password = match unsafe { CStr::from_ptr(proxy_password) }.to_str() {
+        Ok(value) => value.to_owned(),
+        Err(_) => return IDEVICE_SOCKS5_PROBE_INVALID_ARGUMENT,
+    };
+    let proxy = match Socks5Proxy::new(
+        std::net::SocketAddr::new(proxy_ip, proxy_port),
+        username,
+        password,
+    ) {
+        Ok(proxy) => proxy,
+        Err(_) => return IDEVICE_SOCKS5_PROBE_INVALID_ARGUMENT,
+    };
+
+    run_sync_local(probe_socks5_target(
+        &proxy,
+        target,
+        Duration::from_millis(u64::from(timeout_ms)),
+    ))
+}
+
 /// Pairs with a device over the network via raw RPPairing, without creating a tunnel.
 ///
 /// This is for tvOS.
@@ -682,8 +808,11 @@ pub unsafe extern "C" fn idevice_tcp_probe_via_socks5(
 ///   successful pair-verify/pair-setup. Pass a freshly generated file
 ///   (`rp_pairing_file_generate`) for a first-time pairing.
 /// * `pin_callback` / `pin_context` - invoked synchronously to obtain the PIN
-///   shown on the device. It cannot be interrupted. This function has no
-///   end-to-end setup deadline; only the initial TCP connect is bounded.
+///   shown on the device. It cannot be interrupted. If `pin_callback` is NULL,
+///   the default PIN is used; if a supplied callback returns NULL, pairing is
+///   cancelled with `CanceledByUser`. The callback's string is copied before it
+///   returns. This function has no end-to-end setup deadline; only the initial
+///   TCP connect is bounded.
 ///   If a later protocol error or connection failure follows a remote pair-setup
 ///   commit, the unchanged local file is preserved while the device may have changed.
 /// * `out_peer_device` - optional. If non-NULL, receives the paired device's
@@ -726,7 +855,7 @@ pub unsafe extern "C" fn rppairing_pair_network(
         let conn = RpPairingSocket::new(stream);
 
         let mut rpc = RemotePairingClient::new(conn, &host);
-        rpc.connect(rpf, async || get_pin(pin_callback, &ctx))
+        rpc.connect_with_options_fallible(rpf, true, async || get_pin(pin_callback, &ctx))
             .await?;
 
         // Only present when a pair-setup ran; a successful pair-verify has none.
@@ -749,18 +878,24 @@ pub unsafe extern "C" fn rppairing_pair_network(
     }
 }
 
-// This C callback is synchronous and runs inline on the executor thread. Tokio
-// timeouts cannot pre-empt it; callers that block must account for the extra time.
-fn get_pin(cb: Option<extern "C" fn(*mut c_void) -> *const c_char>, ctx: &PinCtx) -> String {
-    if let Some(cb) = cb {
-        let ptr = cb(ctx.0);
-        if !ptr.is_null()
-            && let Ok(s) = unsafe { CStr::from_ptr(ptr) }.to_str()
-        {
-            return s.to_string();
-        }
+// This C callback is synchronous and runs inline on the dedicated pairing
+// executor. A missing callback retains the documented default PIN; a supplied
+// callback returning NULL means the user cancelled or did not provide a PIN.
+fn get_pin(
+    cb: Option<extern "C" fn(*mut c_void) -> *const c_char>,
+    ctx: &PinCtx,
+) -> Result<String, IdeviceError> {
+    let Some(cb) = cb else {
+        return Ok("000000".to_string());
+    };
+    let ptr = cb(ctx.0);
+    if ptr.is_null() {
+        return Err(IdeviceError::CanceledByUser);
     }
-    "000000".to_string()
+    let pin = unsafe { CStr::from_ptr(ptr) }
+        .to_str()
+        .map_err(|_| IdeviceError::FfiInvalidString)?;
+    Ok(pin.to_owned())
 }
 
 #[cfg(test)]
@@ -776,6 +911,20 @@ mod transport_tests {
         task::{Context, Poll},
     };
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+
+    extern "C" fn missing_pin_callback(_context: *mut c_void) -> *const c_char {
+        std::ptr::null()
+    }
+
+    #[test]
+    fn absent_pin_callback_uses_default_but_null_result_cancels() {
+        let context = PinCtx(std::ptr::null_mut());
+        assert_eq!(get_pin(None, &context).unwrap(), "000000");
+        assert!(matches!(
+            get_pin(Some(missing_pin_callback), &context),
+            Err(IdeviceError::CanceledByUser)
+        ));
+    }
 
     #[derive(Debug)]
     struct PendingReadTransport(Arc<AtomicBool>);
@@ -820,6 +969,38 @@ mod transport_tests {
         assert!(Socks5Proxy::new(remote, "tsnet".into(), "secret".into()).is_err());
         let local = "127.0.0.1:1080".parse().unwrap();
         assert!(Socks5Proxy::new(local, "tsnet".into(), String::new()).is_err());
+    }
+
+    #[test]
+    fn socks5_probe_classifies_proxy_and_endpoint_failures_separately() {
+        assert_eq!(
+            classify_socks5_probe_error(Socks5Error::ProxyServerUnreachable),
+            IDEVICE_SOCKS5_PROBE_PROXY_UNAVAILABLE
+        );
+        assert_eq!(
+            classify_socks5_probe_error(Socks5Error::ConnectionRefused),
+            IDEVICE_SOCKS5_PROBE_ENDPOINT_UNREACHABLE
+        );
+        assert_eq!(
+            classify_socks5_probe_error(Socks5Error::PasswordAuthFailure(1)),
+            IDEVICE_SOCKS5_PROBE_PROXY_AUTH_FAILED
+        );
+    }
+
+    #[tokio::test]
+    async fn socks5_probe_timeout_covers_the_proxy_handshake() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+        let proxy = Socks5Proxy::new(proxy_addr, "tsnet".into(), "secret".into()).unwrap();
+        let target = "127.0.0.1:49152".parse().unwrap();
+
+        let result = probe_socks5_target(&proxy, target, Duration::from_millis(25)).await;
+        assert_eq!(result, IDEVICE_SOCKS5_PROBE_TIMED_OUT);
+        server.abort();
     }
 
     #[tokio::test]

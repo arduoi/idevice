@@ -22,7 +22,8 @@ struct UsbTunnelResult {
 
 /// PIN callback type for Apple TV / Vision Pro pairing.
 /// For iOS, pass nullptr (defaults to "000000").
-/// The returned string must be null-terminated and valid until the next call.
+/// A supplied callback's returned string is copied immediately; keep it valid
+/// through the callback return. Return nullptr to cancel instead of using the default PIN.
 using PinCallback = const char* (*) (void* context);
 
 /// Creates an RSD tunnel over USB via CoreDeviceProxy.
